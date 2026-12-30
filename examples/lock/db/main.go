@@ -1,12 +1,35 @@
 // Command db demonstrates how to protect a database resource using fencing
 // tokens. Unlike the HTTP/gRPC examples where a guard middleware sits in front
-// of the resource, database protection requires storing the fencing token
-// inside the database itself and verifying it atomically within the same
-// transaction as the write.
+// of the resource, strict protection requires verifying the fencing token
+// atomically within the same transaction as the write.
 //
-// This example uses an in-memory database to remain self-contained. In
-// production replace the in-memory implementation with a real SQL database;
-// the comments in Database.Write show the equivalent SQL pattern.
+// disco does not wrap your storage: the resource does the check itself, inside
+// its own transaction (see Database.fenced). The high-water mark is stored next
+// to the data, in the resource's own consistent storage, so every replica of
+// the resource that shares that storage shares the mark. The pattern, in one
+// transaction:
+//
+//  1. lock the fence row and read the mark;
+//  2. if token < mark, roll back and return fencing.ErrTokenStale;
+//  3. do the data write;
+//  4. if token > mark, store token as the new mark;
+//  5. commit.
+//
+// This example uses an in-memory database to remain self-contained (and to keep
+// a SQL driver out of this module's dependencies); a mutex stands in for the
+// row lock, and the data and the mark are applied together at "commit". Against
+// a real SQL database the same steps are:
+//
+//	BEGIN;
+//	SELECT token FROM fence WHERE id = 'x' FOR UPDATE;   -- 1: lock + read the mark
+//	-- 2: if token < mark: ROLLBACK and return ErrTokenStale (compare in your
+//	--    code, not via an UPDATE's affected-row count: MySQL reports 0 changed
+//	--    rows when a value is set to itself)
+//	UPDATE orders SET status = 'shipped' WHERE id = 42;  -- 3: the data write
+//	UPDATE fence SET token = $1 WHERE id = 'x';          -- 4: only if token > mark
+//	COMMIT;                                              -- 5
+//
+// See "Protecting a resource" in the README for the full list of requirements.
 //
 // When this pattern is actually warranted: a database's native concurrency
 // control (row locks, SELECT ... FOR UPDATE, serializable transactions)
@@ -52,52 +75,64 @@ import (
 	etcdprovider "github.com/ahrtr/disco/provider/etcd"
 )
 
-// Database is an in-memory store that enforces fencing token protection.
-//
-// In production this would be backed by a SQL database. The fencingToken
-// field maps to a column in a resource_locks table, and Write would execute
-// inside a transaction:
-//
-//	BEGIN;
-//	UPDATE resource_locks
-//	   SET fencing_token = $1
-//	 WHERE resource_key = 'x' AND fencing_token < $1;
-//	-- if 0 rows affected: token is stale → ROLLBACK and reject
-//	INSERT INTO data_table (data) VALUES ($2);
-//	COMMIT;
-//
-// The database transaction guarantees that the token check and the data write
-// are atomic — no concurrent writer can slip through between the two steps.
+// Database is an in-memory resource that fences its own writes. mark is the
+// high-water mark; it lives next to the data and changes only together with it.
 type Database struct {
-	mu           sync.Mutex
-	fencingToken int64
-	data         string
+	mu   sync.Mutex // stands in for the fence row lock held until commit
+	mark int64
+	data string
 }
 
-// Write atomically checks the fencing token and updates the stored data.
-// It accepts token >= current high-water mark and advances the mark when
-// token > current mark. Returns fencing.ErrTokenStale if the token is lower.
-func (db *Database) Write(token fencing.Token, data string) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+// tx stages a transaction's writes; they are applied only on commit.
+type tx struct{ data *string }
 
+func (t *tx) setData(v string) { t.data = &v }
+
+// Write stores data if the fencing token is current. See fenced.
+func (d *Database) Write(token fencing.Token, data string) error {
+	return d.fenced(token, func(t *tx) error { t.setData(data); return nil })
+}
+
+// fenced checks the fencing token, runs write, and advances the high-water
+// mark in ONE transaction, so a stale owner can never write, even if its token
+// went stale an instant earlier. It returns fencing.ErrTokenStale if the token
+// is lower than the stored mark. If write fails, nothing is applied and the
+// mark does not advance.
+func (d *Database) fenced(token fencing.Token, write func(*tx) error) error {
+	if token <= fencing.Zero { // backends only issue positive tokens: fail closed
+		return fencing.ErrNoToken
+	}
+	// 1. Take the lock and read the mark under it. Releasing on return also
+	//    covers a panic in write.
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	t := int64(token)
-	if t < db.fencingToken {
-		return fmt.Errorf("%w (got %d, db high-water=%d)",
-			fencing.ErrTokenStale, token, db.fencingToken)
+
+	// 2. Compare. An equal token is valid: a lock holder writes many times.
+	if t < d.mark {
+		return fmt.Errorf("%w (got %d, db high-water=%d)", fencing.ErrTokenStale, token, d.mark)
 	}
-	if t > db.fencingToken {
-		db.fencingToken = t
+	// 3. The data write, staged on the transaction. If it fails we return here:
+	//    nothing was applied and the mark does not advance.
+	var staged tx
+	if err := write(&staged); err != nil {
+		return err
 	}
-	db.data = data
+	// 4 + 5. Commit: apply the data and advance the mark together.
+	if staged.data != nil {
+		d.data = *staged.data
+	}
+	if t > d.mark {
+		d.mark = t
+	}
 	return nil
 }
 
-// State returns the current data and fencing token for diagnostics.
-func (db *Database) State() (data string, token int64) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	return db.data, db.fencingToken
+// State returns the current data for diagnostics.
+func (d *Database) State() (data string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.data
 }
 
 const lockKey = "/locks/my-db-resource"
@@ -158,8 +193,7 @@ func main() {
 		if err := db.Write(grantB.Token(), "hello from client B"); err != nil {
 			log.Printf("Client B: write rejected: %v", err)
 		} else {
-			data, tok := db.State()
-			log.Printf("Client B: write accepted — data=%q  db_token=%d", data, tok)
+			log.Printf("Client B: write accepted — data=%q", db.State())
 		}
 		close(bWritten)
 

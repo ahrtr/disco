@@ -91,7 +91,8 @@ disco/
 ├── server/                 # discod — a single embedded-etcd binary for local dev/testing, see server/README.md
 └── examples/
     ├── lock/
-    │   ├── db/             # Direct DB protection: fencing token stored and checked inside the DB
+    │   ├── db/             # SQL-style resource that checks the token in the write's own transaction
+    │   ├── etcd/           # etcd resource that checks the token in the write's own etcd transaction, across two replicas
     │   ├── http/
     │   │   ├── resource/   # HTTP resource server protected by guard middleware
     │   │   └── client/     # HTTP client: zombie scenario over HTTP
@@ -139,6 +140,72 @@ requests from older owners (lower token) are rejected:
 Owner A gets token 34  ──► writes to DB (token 34 accepted)
 Owner A's lease expires ──► Owner B gets token 51
 Owner A reappears as zombie ──► writes to DB with token 34 → REJECTED (34 < 51)
+```
+
+### Protecting a resource (resource server side)
+
+`guard.Guard` (see [Resource guard](#resource-guard-server-side)) is a simple
+in-memory implementation for demos: each replica has its own mark, the mark is
+lost on restart, and a token can still go stale between the check and the
+resource's write. **Strict safety is the resource's own job**, done in the
+resource's storage. disco does not wrap that storage or add an interface to
+learn; it only defines the token (`fencing.Token`, `fencing.ErrTokenStale`) and
+the transport (`fencing.ExtractHTTP`, `fencing.FromGRPCContext`).
+
+The resource must ensure:
+
+1. **The data write and the high-water-mark advance happen in the same
+   transaction**, so they are atomic: either both commit or neither does.
+2. **The check happens in that same transaction.** Read the mark under a lock
+   (`SELECT ... FOR UPDATE`), or remember its version and make the commit
+   conditional on it (etcd `ModRevision`, a DynamoDB conditional write, Redis
+   `WATCH`); if the condition fails, re-read and start over. A read outside the
+   transaction reopens the time-of-check/time-of-use gap.
+3. **Reject `token < mark`** with `fencing.ErrTokenStale` and write nothing.
+   **Accept `token == mark`**: a lock holder writes many times. Advance the mark
+   only when `token > mark`.
+4. **A failed write must not advance the mark.** Roll the transaction back.
+5. **Keep the mark in the resource's existing consistent storage**, next to the
+   data. That storage already keeps its replicas consistent, so every replica
+   sees the same mark; replication and consistency stay the storage's job, not
+   disco's.
+6. **Fail closed.** Reject a missing, malformed or non-positive token, and treat
+   any error other than success as "not written" (an unknown commit outcome is
+   safe to retry with the same token, because an equal token is accepted).
+
+A resource whose storage has no transaction or conditional write cannot be
+strictly fenced.
+
+Pitfalls: compare the token in your code rather than inferring staleness from an
+`UPDATE`'s affected-row count (MySQL reports 0 changed rows when a value is set
+to itself, which would make an equal, valid token look stale). On PostgreSQL or
+MySQL, create the fence row up front; `SELECT ... FOR UPDATE` on a missing row
+locks nothing. Bound an optimistic retry loop with a context deadline.
+
+Runnable examples: [`examples/lock/db`](examples/lock/db) (an in-memory database standing in for a SQL one, with the SQL steps in its comments) and
+[`examples/lock/etcd`](examples/lock/etcd) (etcd, optimistic commit). SQL
+shape, with every error checked:
+
+```go
+tx, err := db.BeginTx(ctx, nil)
+if err != nil { return err }
+defer tx.Rollback() // no-op after Commit; releases the lock on any early return or panic
+
+var mark int64 // lock the fence row and read the mark in one statement
+if err := tx.QueryRowContext(ctx, "SELECT token FROM fence WHERE id = ? FOR UPDATE", id).Scan(&mark); err != nil {
+    return err // includes sql.ErrNoRows if the fence row is missing: fail closed
+}
+if int64(token) < mark { return fencing.ErrTokenStale }
+
+if _, err := tx.ExecContext(ctx, "UPDATE orders SET status='shipped' WHERE id=42"); err != nil { // your write
+    return err
+}
+if int64(token) > mark {
+    if _, err := tx.ExecContext(ctx, "UPDATE fence SET token = ? WHERE id = ?", int64(token), id); err != nil {
+        return err
+    }
+}
+return tx.Commit()
 ```
 
 ## Quick start
@@ -314,7 +381,8 @@ for l := range svc.Observe(ctx) {
 
 `Guard` only cares about the `fencing.Token` value, so the same guard protects
 resources for both lock holders and elected leaders — no separate code path
-needed.
+needed. This in-memory `Guard` is for demos; for strict safety see
+[Protecting a resource](#protecting-a-resource-resource-server-side).
 
 ```go
 import "github.com/ahrtr/disco/fencing/guard"
@@ -368,8 +436,11 @@ go run ./server/src/cmd/discod
 ```
 
 ```bash
-# Direct DB protection (fencing token stored inside the database):
+# SQL resource that checks the token in the write's own transaction:
 go run ./examples/lock/db
+
+# etcd resource that checks the token in the write's own transaction, two replicas:
+go run ./examples/lock/etcd
 
 # HTTP zombie scenario (two terminals):
 go run ./examples/lock/http/resource
