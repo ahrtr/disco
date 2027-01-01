@@ -1,7 +1,6 @@
 // Command db demonstrates how to protect a database resource using fencing
-// tokens. Unlike the HTTP/gRPC examples where a guard middleware sits in front
-// of the resource, strict protection requires verifying the fencing token
-// atomically within the same transaction as the write.
+// tokens. Strict protection requires verifying the fencing token atomically
+// within the same transaction as the write.
 //
 // disco does not wrap your storage: the resource does the check itself, inside
 // its own transaction (see Database.fenced). The high-water mark is stored next
@@ -217,7 +216,7 @@ func main() {
 
 	// ── Step 5: Client A wakes up and tries to write with its stale token
 	// The DB rejects it because A's token is lower than the stored high-water
-	// mark — no in-memory guard or middleware needed.
+	// mark.
 	log.Println("Client A: woke up — attempting write with stale token …")
 	if err := db.Write(grantA.Token(), "hello from client A"); err != nil {
 		if errors.Is(err, fencing.ErrTokenStale) {

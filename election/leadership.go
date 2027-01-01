@@ -29,7 +29,7 @@ type Leadership struct {
 }
 
 // Token returns FencingToken as a fencing.Token, ready to pass to
-// fencing.InjectHTTP, fencing.ToGRPCMetadata, or a resource's Check method.
+// fencing.InjectHTTP, fencing.ToGRPCMetadata, or your resource's own transactional check.
 func (l *Leadership) Token() fencing.Token {
 	return fencing.Token(l.FencingToken)
 }

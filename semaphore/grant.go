@@ -19,7 +19,7 @@ type Grant struct {
 }
 
 // Token returns the fencing token as a fencing.Token, ready to pass to
-// fencing.InjectHTTP, fencing.ToGRPCMetadata, or a resource's Check method.
+// fencing.InjectHTTP, fencing.ToGRPCMetadata, or your resource's own transactional check.
 func (g *Grant) Token() fencing.Token {
 	return fencing.Token(g.FencingToken)
 }
