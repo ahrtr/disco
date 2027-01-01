@@ -18,8 +18,8 @@ func TestExtractHTTPMissingHeaderIsErrNoToken(t *testing.T) {
 // review: a request carrying a literal "0" header parsed successfully as
 // Token(0) instead of being rejected, even though Zero's doc explicitly
 // says no backend ever issues it and it should be treated as no token —
-// letting a client that never actually held a lock pass an unseeded
-// Guard.
+// letting a client that never held a lock pass a fresh resource whose mark is
+// still zero.
 func TestExtractHTTPLiteralZeroIsErrNoToken(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
 	req.Header.Set(HTTPHeader, "0")

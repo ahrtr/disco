@@ -4,7 +4,7 @@
 // the election.
 //
 // Scenario:
-//  1. A real HTTP resource server, guarded by fencing/guard, starts up.
+//  1. A real HTTP resource server, which fences its own writes, starts up.
 //  2. Candidate A campaigns and wins immediately (it's the only candidate),
 //     then writes to the resource — accepted.
 //  3. A dedicated watcher (a passive observer, not a candidate) starts
@@ -32,27 +32,45 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/ahrtr/disco/election"
 	"github.com/ahrtr/disco/fencing"
-	"github.com/ahrtr/disco/fencing/guard"
 	etcdprovider "github.com/ahrtr/disco/provider/etcd"
 )
 
 const electionKey = "/elections/my-service"
 
 func main() {
-	// ── Step 1: A real HTTP resource server, started up front
-	// Guarded by fencing/guard's HTTP middleware, the same one
-	// examples/lock/http/resource uses — this is a real net/http server
-	// accepting real requests, just started in-process for convenience.
-	g := guard.New()
-	resource := httptest.NewServer(g.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "write accepted; high-water=%d\n", g.HighWater())
-	})))
+	// ── A real HTTP resource server that fences its own writes. Its
+	// high-water mark lives with its data and is checked and advanced in the
+	// same critical section as the write, so a stale token can never write.
+	// (Here a mutex stands in for the storage transaction a real resource
+	// would use; see examples/lock/db and the README section "Protecting a
+	// resource".)
+	var (
+		mu   sync.Mutex
+		mark fencing.Token
+	)
+	resource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, err := fencing.ExtractHTTP(r)
+		if err != nil { // missing or malformed token: fail closed
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if token < mark {
+			http.Error(w, fencing.ErrTokenStale.Error(), http.StatusConflict)
+			return
+		}
+		// The resource's write would happen here, together with the mark update.
+		mark = token
+		fmt.Fprintf(w, "write accepted; high-water=%d\n", mark)
+	}))
 	defer resource.Close()
 	log.Printf("Resource: real HTTP server listening at %s", resource.URL)
 

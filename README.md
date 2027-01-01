@@ -85,21 +85,13 @@ disco/
 ├── semaphore/              # Distributed counting semaphore — Service interface, Grant, Stat, errors
 ├── election/               # Leader election — Service interface, Leadership, errors
 ├── fencing/                # Token type + HTTP/gRPC transport helpers (shared by lock, rwlock, semaphore, and election)
-│   └── guard/              # Server-side validator: high-water mark, HTTP middleware, gRPC interceptors
 ├── provider/               # Backend implementations (shared across features)
 │   └── etcd/               # etcd backend; zookeeper/redis planned
 ├── server/                 # discod — a single embedded-etcd binary for local dev/testing, see server/README.md
 └── examples/
     ├── lock/
     │   ├── db/             # SQL-style resource that checks the token in the write's own transaction
-    │   ├── etcd/           # etcd resource that checks the token in the write's own etcd transaction, across two replicas
-    │   ├── http/
-    │   │   ├── resource/   # HTTP resource server protected by guard middleware
-    │   │   └── client/     # HTTP client: zombie scenario over HTTP
-    │   └── grpc/
-    │       ├── pb/         # gRPC service definition (JSON codec, no protoc required)
-    │       ├── resource/   # gRPC resource server protected by guard interceptor
-    │       └── client/     # gRPC client: zombie scenario over gRPC
+    │   └── etcd/           # etcd resource that checks the token in the write's own etcd transaction, across two replicas
     ├── rwlock/
     │   └── basic/          # Concurrent readers, an exclusive writer, and a writer zombie/fencing handoff
     ├── semaphore/
@@ -144,11 +136,10 @@ Owner A reappears as zombie ──► writes to DB with token 34 → REJECTED (3
 
 ### Protecting a resource (resource server side)
 
-`guard.Guard` (see [Resource guard](#resource-guard-server-side)) is a simple
-in-memory implementation for demos: each replica has its own mark, the mark is
-lost on restart, and a token can still go stale between the check and the
-resource's write. **Strict safety is the resource's own job**, done in the
-resource's storage. disco does not wrap that storage or add an interface to
+**Strict safety is the resource's own job**, done in the resource's storage. A
+mark kept in a process's memory is not enough: each replica would have its own
+mark, it would be lost on restart, and a token could still go stale between the
+check and the write. disco does not wrap that storage or add an interface to
 learn; it only defines the token (`fencing.Token`, `fencing.ErrTokenStale`) and
 the transport (`fencing.ExtractHTTP`, `fencing.FromGRPCContext`).
 
@@ -377,33 +368,6 @@ for l := range svc.Observe(ctx) {
 }
 ```
 
-### Resource guard (server side)
-
-`Guard` only cares about the `fencing.Token` value, so the same guard protects
-resources for both lock holders and elected leaders — no separate code path
-needed. This in-memory `Guard` is for demos; for strict safety see
-[Protecting a resource](#protecting-a-resource-resource-server-side).
-
-```go
-import "github.com/ahrtr/disco/fencing/guard"
-
-g := guard.New()
-
-// As HTTP middleware:
-http.Handle("/write", g.HTTPMiddleware(writeHandler))
-
-// As gRPC interceptors:
-grpc.NewServer(
-    grpc.UnaryInterceptor(g.UnaryInterceptor()),
-    grpc.StreamInterceptor(g.StreamInterceptor()),
-)
-
-// Or manually:
-if err := g.Check(incomingToken); err != nil {
-    // errors.Is(err, fencing.ErrTokenStale) → reject
-}
-```
-
 ## Key design decisions
 
 | Decision                                         | Rationale                                                                                                                                                                                                                                    |
@@ -412,7 +376,6 @@ if err := g.Check(incomingToken); err != nil {
 | `CreateRevision` as election fencing token       | A candidate's key can be created at any time and simply queues up; it's only recognized as leader once every lower-`CreateRevision` key has been removed, so each leadership term's token is always strictly higher than the one it replaced |
 | Semaphore is a count check, not a rank check     | `limit` keys registered under the prefix means everyone's holding a permit; waiting only needs enough predecessors gone, not all of them — the direct generalization of mutex's "am I the first-created key" (limit 1) check                 |
 | Provider manages keepalive                       | The session's keepalive goroutine runs internally; callers watch `svc.Done()` instead of calling `Renew()`                                                                                                                                   |
-| `Guard` high-water mark                          | Atomic CAS loop with no locks; accepts `token >= mark`, rejects `token < mark`; shared by lock, rwlock, semaphore, and election since it only validates `fencing.Token`                                                                      |
 | Caller-owned etcd client                         | The caller creates, configures, and closes the etcd client; the provider never closes it                                                                                                                                                     |
 | No `init()` auto-registration                    | Providers are constructed explicitly; no hidden init-time side effects                                                                                                                                                                       |
 
@@ -441,14 +404,6 @@ go run ./examples/lock/db
 
 # etcd resource that checks the token in the write's own transaction, two replicas:
 go run ./examples/lock/etcd
-
-# HTTP zombie scenario (two terminals):
-go run ./examples/lock/http/resource
-go run ./examples/lock/http/client
-
-# gRPC zombie scenario (two terminals):
-go run ./examples/lock/grpc/resource
-go run ./examples/lock/grpc/client
 
 # Leader election, failover, and fencing token handoff between leaders:
 go run ./examples/election/basic
